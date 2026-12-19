@@ -1,0 +1,27 @@
+# Model weights & caches
+*.safetensors
+*.gguf
+*.bin
+models/
+
+# Build outputs
+build/
+bwf/
+out/
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.o
+
+# Logs & benchmark traces (traces may include full prompts/replies)
+*.jsonl
+*.log
+*.csv
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

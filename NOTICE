@@ -1,0 +1,25 @@
+Third-Party Notices and Attributions
+====================================
+
+This repository contains patches, documentation, and benchmark tooling under
+the MIT License (see LICENSE). It does NOT redistribute model weights, binaries,
+or upstream source archives.
+
+- franzmoca/muse-glimmer-gufo-extension (MIT License)
+  Copyright (c) 2026 Francesco Moca
+  Upstream base for the patch series in patches/.
+
+- gufo-org/gufo (MIT License)
+  Copyright (c) 2026 gufo contributors
+  Host inference server and CMake extension framework.
+
+- Inkling 2 pre-tokenizer and Unicode tables (MIT License)
+  Copyright (c) 2026 headbouyJB
+  Included in upstream franzmoca/muse-glimmer-gufo-extension under LICENSES/.
+
+- Meta Muse Glimmer 1.5 30B INT4 & assistant weights (Apache License 2.0)
+  Not redistributed by this repository. Downloaded separately by the user from
+  Meta's official release under Meta's Apache 2.0 terms and usage policy.
+
+- Inco AI DFlash-2
+  Speculative drafting architecture used by Muse Glimmer 1.5's assistant model.

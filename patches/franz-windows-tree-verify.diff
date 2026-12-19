@@ -1,0 +1,1701 @@
+diff --git a/draft_policy.cpp b/draft_policy.cpp
+index 0a33400..9c3a5e5 100644
+--- a/draft_policy.cpp
++++ b/draft_policy.cpp
+@@ -3,6 +3,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <numeric>
++#include <queue>
++#include <tuple>
+ #include <utility>
+ 
+ namespace gufo::models::muse_glimmer {
+@@ -64,6 +66,153 @@ DraftChain WalkLattice(std::span<const std::int32_t> candidates,
+   return out;
+ }
+ 
++namespace {
++
++struct TreeNode {
++  std::size_t depth, pick;
++  int parent;        ///< index into the chosen nodes, -1 for the anchor
++  float confidence;  ///< of a coupled draw, else -1
++};
++
++/// Best-first: `expand(parent, depth, previous pick, reach, push)` offers a
++/// node's children with push(reach, node); the `nodes` likeliest are kept.
++template<class Expand>
++std::vector<TreeNode> BestFirst(std::size_t nodes, const Expand& expand) {
++  // (reach, then earlier pushed first for ties)
++  using Entry = std::tuple<double, std::size_t, TreeNode>;
++  const auto less = [](const Entry& a, const Entry& b) {
++    return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) < std::get<0>(b)
++                                            : std::get<1>(a) > std::get<1>(b);
++  };
++  std::priority_queue<Entry, std::vector<Entry>, decltype(less)> frontier(
++      less);
++  std::size_t pushed = 0;
++  const auto push = [&](double reach, const TreeNode& node) {
++    frontier.emplace(reach, pushed++, node);
++  };
++  std::vector<TreeNode> chosen;
++  expand(-1, std::size_t{0}, std::size_t{0}, 1.0, push);
++  while (chosen.size() < nodes && !frontier.empty()) {
++    [[maybe_unused]] const auto [reach, order_pushed, node] = frontier.top();
++    frontier.pop();
++    chosen.push_back(node);
++    expand(static_cast<int>(chosen.size() - 1), node.depth + 1, node.pick,
++           reach, push);
++  }
++  return chosen;
++}
++
++/// Siblings were chosen likeliest first; lays them out depth-first.
++DraftTree Layout(const std::vector<TreeNode>& chosen,
++                 std::span<const std::int32_t> candidates, std::size_t top_k) {
++  std::vector<std::vector<int>> children(chosen.size() + 1);
++  for (std::size_t i = 0; i < chosen.size(); ++i)
++    children[static_cast<std::size_t>(chosen[i].parent + 1)].push_back(
++        static_cast<int>(i));
++  DraftTree out;
++  std::vector<std::pair<int, std::uint8_t>> stack;  // node, parent row
++  for (auto c = children[0].rbegin(); c != children[0].rend(); ++c)
++    stack.emplace_back(*c, std::uint8_t{0});
++  while (!stack.empty()) {
++    const auto [node, parent] = stack.back();
++    stack.pop_back();
++    const auto& n = chosen[static_cast<std::size_t>(node)];
++    out.tokens.push_back(candidates[n.depth * top_k + n.pick]);
++    out.parents.push_back(parent);
++    out.confidence.push_back(n.confidence);
++    const auto row = static_cast<std::uint8_t>(out.tokens.size());
++    const auto& kids = children[static_cast<std::size_t>(node + 1)];
++    for (auto c = kids.rbegin(); c != kids.rend(); ++c)
++      stack.emplace_back(*c, row);
++  }
++  return out;
++}
++
++/// Unnormalized probabilities of a lattice row at `temperature`, and their
++/// order, likeliest first.
++void Probabilities(std::span<const float> row, double temperature,
++                   std::vector<double>* p, std::vector<std::size_t>* order) {
++  const double top = *std::ranges::max_element(row);
++  p->resize(row.size());
++  for (std::size_t i = 0; i < row.size(); ++i)
++    (*p)[i] = std::exp((row[i] - top) / temperature);
++  order->resize(row.size());
++  std::iota(order->begin(), order->end(), std::size_t{0});
++  std::ranges::stable_sort(*order, [&](std::size_t a, std::size_t b) {
++    return (*p)[a] > (*p)[b];
++  });
++}
++
++}  // namespace
++
++DraftTree GrowTree(std::span<const std::int32_t> candidates,
++                   std::span<const float> scores, std::size_t drafts,
++                   std::size_t top_k, std::size_t nodes, double temperature) {
++  std::vector<double> p;
++  std::vector<std::size_t> order;
++  const auto expand = [&](int parent, std::size_t depth, std::size_t previous,
++                          double reach, const auto& push) {
++    if (depth >= drafts)
++      return;
++    Probabilities(scores.subspan((depth * top_k + previous) * top_k, top_k),
++                  temperature, &p, &order);
++    const double total = std::accumulate(p.begin(), p.end(), 0.0);
++    for (std::size_t i = 0; i < std::min(top_k, nodes); ++i)
++      push(reach * p[order[i]] / total,
++           TreeNode{depth, order[i], parent, -1.0F});
++  };
++  return Layout(BestFirst(nodes, expand), candidates, top_k);
++}
++
++DraftTree GrowSampledTree(std::span<const std::int32_t> candidates,
++                          std::span<const float> scores, std::size_t drafts,
++                          std::size_t top_k, std::size_t nodes,
++                          const sampling::SamplerState& sampler,
++                          const DraftCalibration& calibration) {
++  const auto& config = sampler.config();
++  const double temperature =
++      config.temperature > 0.0F ? double{config.temperature} : 1.0;
++  sampling::SamplerState ahead = sampler;  // only its uniforms are used
++  std::vector<double> uniforms(drafts);
++  for (auto& u : uniforms)
++    u = ahead.Uniform();
++  std::vector<double> p;
++  std::vector<std::size_t> order;
++  const auto expand = [&](int parent, std::size_t depth, std::size_t previous,
++                          double reach, const auto& push) {
++    if (depth >= drafts)
++      return;
++    Probabilities(scores.subspan((depth * top_k + previous) * top_k, top_k),
++                  temperature, &p, &order);
++    // As WalkLattice: the candidates the sampler keeps, and its draw.
++    const double total = std::accumulate(p.begin(), p.end(), 0.0);
++    std::size_t count = 0;
++    double kept = 0.0;
++    while (count < top_k && (count == 0 || (kept < config.top_p * total &&
++                                            p[order[count]] >= config.min_p)))
++      kept += p[order[count++]];
++    double draw = uniforms[depth] * kept;
++    std::size_t i = 0;
++    while (i + 1 < count && draw >= p[order[i]])
++      draw -= p[order[i++]];
++    const std::size_t pick = order[i];
++    const auto confidence = static_cast<float>(p[pick] / kept);
++    const double accept = std::clamp(calibration.Estimate(confidence), 0.0, 1.0);
++    push(reach * accept, TreeNode{depth, pick, parent, confidence});
++    const double rest = kept - p[pick];
++    if (rest <= 0.0)
++      return;
++    for (std::size_t j = 0, offered = 0; j < count && offered < nodes; ++j) {
++      if (order[j] == pick)
++        continue;
++      push(reach * (1.0 - accept) * p[order[j]] / rest,
++           TreeNode{depth, order[j], parent, -1.0F});
++      ++offered;
++    }
++  };
++  return Layout(BestFirst(nodes, expand), candidates, top_k);
++}
++
+ DraftCalibration::DraftCalibration(bool sampled) {
+   constexpr double kWeight = 16.0;
+   for (std::size_t b = 0; b < kBins; ++b) {
+diff --git a/draft_policy.hpp b/draft_policy.hpp
+index 52c9ea2..acba4ab 100644
+--- a/draft_policy.hpp
++++ b/draft_policy.hpp
+@@ -26,6 +26,36 @@ struct DraftChain {
+                                      std::size_t drafts, std::size_t top_k,
+                                      const sampling::SamplerState& sampler);
+ 
++/// Drafted tokens as a tree, in verify rows: row 0 is the anchor and row
++/// i + 1 holds tokens[i], whose parent is row parents[i]. Rows are depth-first
++/// with the likelier child first, so the drafter's best chain comes first.
++struct DraftTree {
++  std::vector<std::int32_t> tokens;
++  std::vector<std::uint8_t> parents;
++  /// For a sampled tree, the confidence of each node that is its parent's
++  /// coupled draw (as WalkLattice's), else -1.
++  std::vector<float> confidence;
++};
++
++/// The `nodes` likeliest paths of a lattice, by the product of the drafter's
++/// probabilities (at `temperature`) along them, at most `drafts` deep.
++[[nodiscard]] DraftTree GrowTree(std::span<const std::int32_t> candidates,
++                                 std::span<const float> scores,
++                                 std::size_t drafts, std::size_t top_k,
++                                 std::size_t nodes, double temperature);
++
++class DraftCalibration;
++/// The same for a sampled request. Every node at one depth shares the uniform
++/// the sampler will use there, so each node's likeliest child is the one
++/// WalkLattice would draw with it, reached as often as `calibration` says
++/// such drafts are accepted; its other children share the rest by the
++/// drafter's probability under the request's temperature, top-p and min-p.
++[[nodiscard]] DraftTree GrowSampledTree(
++    std::span<const std::int32_t> candidates, std::span<const float> scores,
++    std::size_t drafts, std::size_t top_k, std::size_t nodes,
++    const sampling::SamplerState& sampler,
++    const DraftCalibration& calibration);
++
+ /// How often drafts of a given confidence are accepted, learned from outcomes
+ /// on top of a prior.
+ class DraftCalibration {
+diff --git a/engine.cpp b/engine.cpp
+index 5c4d82a..3fe111f 100644
+--- a/engine.cpp
++++ b/engine.cpp
+@@ -107,18 +107,19 @@ void Engine::Decode(std::span<Session* const> sessions,
+ void Engine::Verify(std::span<const Sequence> sequences) {
+   std::vector<rocm::Executor::Run> runs;
+   std::vector<std::int32_t> tokens;
+-  for (const auto& [session, next] : sequences) {
++  for (const auto& [session, next, parents] : sequences) {
+     if (next.empty() || next.size() > kMaxVerifyRows ||
+         next.size() > options_.max_context - session->position)
+       throw std::invalid_argument("muse_glimmer: decode out of range");
+     tokens.insert(tokens.end(), next.begin(), next.end());
+     runs.push_back({.cache = session->cache.get(),
+                     .rows = static_cast<std::uint32_t>(next.size()),
+-                    .first_position = session->position});
++                    .first_position = session->position,
++                    .parents = parents});
+   }
+   if (tokens.empty() || tokens.size() > kMaxVerifyRows)
+     throw std::invalid_argument("muse_glimmer: decode out of range");
+-  for (const auto& [session, next] : sequences)
++  for (const auto& [session, next, parents] : sequences)
+     Announce(*session, static_cast<std::uint32_t>(next.size()));
+   (void)decode_.Forward(runs, tokens,
+                         static_cast<std::uint32_t>(tokens.size()));
+@@ -138,6 +139,11 @@ void Engine::Accept(Session& session, std::size_t row) const {
+   ++session.position;
+ }
+ 
++void Engine::Compact(Session& session, std::uint32_t first_position,
++                     std::span<const std::uint8_t> path) {
++  decode_.Compact(*session.cache, first_position, path);
++}
++
+ void Engine::Draft(std::span<const DraftRequest> requests) {
+   if (!drafter_)
+     throw std::logic_error("muse_glimmer: no drafter is loaded");
+diff --git a/engine.hpp b/engine.hpp
+index b208863..f82a145 100644
+--- a/engine.hpp
++++ b/engine.hpp
+@@ -83,6 +83,8 @@ public:
+   struct Sequence {
+     Session* session;
+     std::span<const std::int32_t> tokens;
++    /// A tree of tokens instead (rocm::Executor::Run::parents); see Compact.
++    std::span<const std::uint8_t> parents{};
+   };
+   /// Evaluates each session's next tokens, kMaxVerifyRows in all, and leaves
+   /// the sessions where they were. Each row's logits are exactly those of
+@@ -93,6 +95,10 @@ public:
+   [[nodiscard]] std::span<const float> VerifiedLogits(std::size_t row) const;
+   /// Moves a session past the verified token of `row`, its next one.
+   void Accept(Session& session, std::size_t row) const;
++  /// After accepting a path through a tree that started at first_position:
++  /// path[i] is the tree row accepted at depth i, relative to the tree.
++  void Compact(Session& session, std::uint32_t first_position,
++               std::span<const std::uint8_t> path);
+ 
+   [[nodiscard]] bool has_drafter() const { return drafter_ != nullptr; }
+   struct DraftRequest {
+diff --git a/extension.cmake b/extension.cmake
+index 4dd8cfe..d53228a 100644
+--- a/extension.cmake
++++ b/extension.cmake
+@@ -45,8 +45,9 @@ if(TARGET gufo_muse_glimmer_hip)
+     SOURCES hip/attention.hip.cpp hip/draft_layers.hip.cpp hip/layers.hip.cpp
+       hip/packed_gemm.hip.cpp hip/packed_gemv.hip.cpp hip/state_copy.hip.cpp
+       vision/kernels.hip.cpp
+-    OPTIONS -O3 -fno-fast-math -ffp-contract=off
+-      -Wno-unused-command-line-argument)
++    OPTIONS ${GUFO_CLANG_OPTION}-O3 ${GUFO_CLANG_OPTION}-fno-fast-math
++      ${GUFO_CLANG_OPTION}-ffp-contract=off
++      ${GUFO_CLANG_OPTION}-Wno-unused-command-line-argument)
+   target_include_directories(gufo_muse_glimmer_hip PUBLIC
+     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+ endif()
+@@ -72,10 +73,15 @@ gufo_extension_target(
+   LINK_LIBRARIES gufo_muse_glimmer_core gufo_ext_runtime
+ )
+ if(TARGET gufo_muse_glimmer_reference)
+-  find_package(OpenMP REQUIRED)
+   target_compile_options(gufo_muse_glimmer_reference PRIVATE
+-    -O3 -mavx2 -mfma -mf16c)
+-  target_link_libraries(gufo_muse_glimmer_reference PRIVATE OpenMP::OpenMP_CXX)
++    ${GUFO_CLANG_OPTION}-O3 ${GUFO_CLANG_OPTION}-mavx2
++    ${GUFO_CLANG_OPTION}-mfma ${GUFO_CLANG_OPTION}-mf16c)
++  # clang-cl's OpenMP flags (-Xclang -fopenmp) fail gufo's option validator;
++  # the Windows oracle runs single-threaded (probe bench mode doesn't use it).
++  if(NOT WIN32)
++    find_package(OpenMP REQUIRED)
++    target_link_libraries(gufo_muse_glimmer_reference PRIVATE OpenMP::OpenMP_CXX)
++  endif()
+ endif()
+ 
+ if(BUILD_TESTING AND NOT TARGET muse_glimmer_tests)
+diff --git a/extension.json b/extension.json
+index 51e97f3..70a7acf 100644
+--- a/extension.json
++++ b/extension.json
+@@ -6,7 +6,7 @@
+   "entry": "muse_glimmer_register",
+   "registration_target": "gufo_muse_glimmer",
+   "depends": [],
+-  "platforms": ["linux"],
++  "platforms": ["linux", "windows"],
+   "providers": [
+     {
+       "id": "muse-glimmer",
+diff --git a/hip/attend.hip.hpp b/hip/attend.hip.hpp
+index 8af5688..f89abbd 100644
+--- a/hip/attend.hip.hpp
++++ b/hip/attend.hip.hpp
+@@ -32,12 +32,14 @@ struct State {
+ };
+ 
+ /// Attends positions [from, to) of KV head `kv` and those only; `q` is the
+-/// lane's query.
+-__device__ __forceinline__ State Attend(const KvView& cache,
+-                                        std::uint32_t kv_heads,
+-                                        const std::uint16_t* q,
+-                                        std::uint32_t kv, std::uint32_t from,
+-                                        std::uint32_t to) {
++/// lane's query. Tiles from `tail_tile` on come from `tail_k` and `tail_v`,
++/// [tile - tail_tile][kv_heads] tiles.
++__device__ __forceinline__ State Attend(
++    const KvView& cache, std::uint32_t kv_heads, const std::uint16_t* q,
++    std::uint32_t kv, std::uint32_t from, std::uint32_t to,
++    const std::uint16_t* tail_k = nullptr,
++    const std::uint16_t* tail_v = nullptr,
++    std::uint32_t tail_tile = 0xFFFFFFFFU) {
+   const std::uint32_t lane = threadIdx.x % kLanes;
+   const std::uint32_t sub = lane % 16;
+   const std::uint32_t half = lane / 16;
+@@ -51,10 +53,14 @@ __device__ __forceinline__ State Attend(const KvView& cache,
+     query[d] = Load(q + d * 16);
+   }
+   for (std::uint32_t tile = from / kKeyTile; tile * kKeyTile < to; ++tile) {
++    const bool tail = tile >= tail_tile;
+     const std::size_t base =
+-        (std::size_t{tile % cache.ring_tiles} * kv_heads + kv) * kTileValues;
+-    const std::uint16_t* k = cache.k + base + sub * kHeadDim;
+-    const std::uint16_t* v = cache.v + base + sub * kKeyTile;
++        (std::size_t{tail ? tile - tail_tile : tile % cache.ring_tiles} *
++             kv_heads +
++         kv) *
++        kTileValues;
++    const std::uint16_t* k = (tail ? tail_k : cache.k) + base + sub * kHeadDim;
++    const std::uint16_t* v = (tail ? tail_v : cache.v) + base + sub * kKeyTile;
+     v8f score{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+ #pragma unroll
+     for (std::uint32_t d = 0; d < kSlices; ++d)
+diff --git a/hip/attention.hip.cpp b/hip/attention.hip.cpp
+index f3e8487..31cc868 100644
+--- a/hip/attention.hip.cpp
++++ b/hip/attention.hip.cpp
+@@ -5,6 +5,9 @@
+ namespace gufo::models::muse_glimmer::rocm {
+ namespace {
+ 
++/// Most KV heads of a layer CompactKv handles, the drafter's.
++constexpr std::uint32_t kKvHeadsMax = 8;
++
+ /// A partial: each head's maximum and sum, then [head][dim] values.
+ constexpr std::uint32_t kPartialHead = 2 * kShare;
+ constexpr std::uint32_t kPartialFloats = kPartialHead + kShare * kHeadDim;
+@@ -17,7 +20,17 @@ __device__ __forceinline__ State AttendRow(const AttentionArgs& a,
+       a.q + ((std::size_t{row} * a.kv_heads + kv) * kShare +
+              threadIdx.x % kLanes % 16) *
+                 kHeadDim;
+-  return Attend(a.cache, a.kv_heads, q, kv, from, to);
++  if (a.depth == nullptr)
++    return Attend(a.cache, a.kv_heads, q, kv, from, to);
++  const std::size_t tail = TreeTailValues(row, a.kv_heads);
++  return Attend(a.cache, a.kv_heads, q, kv, from, to, a.tail_k + tail,
++                a.tail_v + tail, a.tail_tile);
++}
++
++/// The position of a row: consecutive, or by its depth in a tree.
++__device__ __forceinline__ std::uint32_t RowPosition(const AttentionArgs& a,
++                                                     std::uint32_t row) {
++  return a.first_position + (a.depth != nullptr ? a.depth[row] : row);
+ }
+ 
+ __device__ __forceinline__ std::uint32_t FirstKey(const AttentionArgs& a,
+@@ -41,7 +54,7 @@ __global__ void __launch_bounds__(kThreads)
+   const std::uint32_t row = task % a.rows;
+   const std::uint32_t kv = task / a.rows % a.kv_heads;
+   const std::uint32_t index = task / a.rows / a.kv_heads;
+-  const std::uint32_t position = a.first_position + row;
++  const std::uint32_t position = RowPosition(a, row);
+   const std::uint32_t start = (first_segment + index) * a.segment;
+   const std::uint32_t from = max(FirstKey(a, position), start);
+   const std::uint32_t to = min(position + 1, start + a.segment);
+@@ -101,6 +114,78 @@ __global__ void __launch_bounds__(kThreads)
+     a.out[at + i] = value[i] / sum * Sigmoid(a.gate[at + i]);
+ }
+ 
++/// One block per (row, tail tile, kv head): the tile as the chain of the
++/// row's ancestors would hold it. Slots past the row are zero.
++__global__ void __launch_bounds__(kThreads) TreeTailKernel(TreeTailArgs a) {
++  const std::uint32_t kv = blockIdx.x % a.kv_heads;
++  const std::uint32_t t = blockIdx.x / a.kv_heads % kTreeTailTiles;
++  const std::uint32_t row = blockIdx.x / a.kv_heads / kTreeTailTiles;
++  const std::uint32_t depth = a.depth[row];
++  const std::uint32_t first = a.first_position / kKeyTile * kKeyTile;
++  const std::size_t out =
++      (std::size_t{(row * kTreeTailTiles + t) * a.kv_heads} + kv) *
++      kTileValues;
++  for (std::uint32_t i = threadIdx.x; i < kTileValues; i += kThreads) {
++    // Keys are [slot][dim], values [dim][slot].
++    const std::uint32_t key_slot = i / kHeadDim, key_dim = i % kHeadDim;
++    const std::uint32_t value_slot = i % kKeyTile, value_dim = i / kKeyTile;
++#pragma unroll
++    for (std::uint32_t part = 0; part < 2; ++part) {
++      const std::uint32_t slot = part == 0 ? key_slot : value_slot;
++      const std::uint32_t position = first + t * kKeyTile + slot;
++      std::uint16_t value = 0;
++      if (position <= a.first_position + depth) {
++        const std::uint32_t source =
++            position < a.first_position
++                ? position
++                : a.first_position +
++                      a.ancestors[row * kTreeMaxRows + position -
++                                  a.first_position];
++        const std::size_t base =
++            (std::size_t{source / kKeyTile % a.cache.ring_tiles} *
++                 a.kv_heads +
++             kv) *
++            kTileValues;
++        value = part == 0
++                    ? a.cache.k[base + source % kKeyTile * kHeadDim + key_dim]
++                    : a.cache.v[base + value_dim * kKeyTile +
++                                source % kKeyTile];
++      }
++      (part == 0 ? a.tail_k : a.tail_v)[out + i] = value;
++    }
++  }
++}
++
++/// One block per (view, kv head); thread t moves component t % 128 of the
++/// keys (t < 128) or values, so no two threads touch the same element. A
++/// move's source can be another's destination, but moves go up the path in
++/// order: move m reads path[m] > m and writes m, and later moves read only
++/// beyond path[m], so each thread may do them one after the other.
++__global__ void __launch_bounds__(kThreads)
++    CompactKernel(const CompactView* views, const std::uint32_t* moves,
++                  std::uint32_t move_count, std::uint32_t first_position) {
++  static_assert(kThreads == 2 * kHeadDim);
++  const CompactView view = views[blockIdx.x / kKvHeadsMax];
++  const std::uint32_t kv = blockIdx.x % kKvHeadsMax;
++  if (kv >= view.kv_heads)
++    return;
++  const bool value = threadIdx.x >= kHeadDim;
++  const std::uint32_t d = threadIdx.x % kHeadDim;
++  std::uint16_t* const data = value ? view.v : view.k;
++  const auto index = [&](std::uint32_t position) {
++    const std::size_t base = (std::size_t{position / kKeyTile %
++                                          view.ring_tiles} *
++                                  view.kv_heads +
++                              kv) *
++                             kTileValues;
++    return base + (value ? d * kKeyTile + position % kKeyTile
++                         : position % kKeyTile * kHeadDim + d);
++  };
++  for (std::uint32_t m = 0; m < move_count; ++m)
++    data[index(first_position + moves[2 * m])] =
++        data[index(first_position + moves[2 * m + 1])];
++}
++
+ /// Task (row, kv head), rows running fastest.
+ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
+   const std::uint32_t lane = threadIdx.x % kLanes;
+@@ -109,7 +194,7 @@ __global__ void __launch_bounds__(kThreads) WholeKernel(AttentionArgs a) {
+     return;
+   const std::uint32_t row = task % a.rows;
+   const std::uint32_t kv = task / a.rows;
+-  const std::uint32_t position = a.first_position + row;
++  const std::uint32_t position = RowPosition(a, row);
+   const State st = AttendRow(a, row, kv, FirstKey(a, position), position + 1);
+   const std::size_t base =
+       ((std::size_t{row} * a.kv_heads + kv) * kShare + lane % 16) * kHeadDim;
+@@ -146,6 +231,24 @@ void Attention(const AttentionArgs& a, hipStream_t stream) {
+   CheckLaunch("Attention merge");
+ }
+ 
++void BuildTreeTail(const TreeTailArgs& a, hipStream_t stream) {
++  TreeTailKernel<<<a.rows * kTreeTailTiles * a.kv_heads, kThreads, 0,
++                   stream>>>(a);
++  CheckLaunch("Tree tail");
++}
++
++void CompactKv(const CompactView* views, std::uint32_t view_count,
++               const std::uint32_t* moves, std::uint32_t move_count,
++               std::uint32_t first_position, hipStream_t stream) {
++  if (view_count == 0 || move_count == 0)
++    return;
++  if (move_count > kTreeMaxRows)
++    throw std::invalid_argument("muse_glimmer: too many moves");
++  CompactKernel<<<view_count * kKvHeadsMax, kThreads, 0, stream>>>(
++      views, moves, move_count, first_position);
++  CheckLaunch("Compact keys and values");
++}
++
+ std::size_t AttentionPartialFloats(std::uint32_t kv_heads,
+                                    std::uint32_t max_keys,
+                                    std::uint32_t segment) {
+diff --git a/hip/executor.cpp b/hip/executor.cpp
+index 7919ae9..20b025d 100644
+--- a/hip/executor.cpp
++++ b/hip/executor.cpp
+@@ -89,6 +89,22 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
+   Check(hipHostMalloc(reinterpret_cast<void**>(&argmax_),
+                       max_logit_rows_ * sizeof(std::int32_t)),
+         "host memory");
++  if (max_rows_ <= kTreeMaxRows) {
++    const std::size_t views =
++        c.num_layers + (draft_ != nullptr ? draft_->layers.size() : 0);
++    Check(hipHostMalloc(reinterpret_cast<void**>(&tree_),
++                        (kTreeMaxRows * (kTreeMaxRows + 1) +
++                         2 * kTreeMaxRows) *
++                            sizeof(std::uint32_t)),
++          "host memory");
++    Check(hipHostMalloc(reinterpret_cast<void**>(&views_),
++                        views * sizeof(CompactView)),
++          "host memory");
++    Check(hipMalloc(reinterpret_cast<void**>(&tail_),
++                    2 * TreeTailValues(kTreeMaxRows, c.num_kv_heads) *
++                        sizeof(std::uint16_t)),
++          "tree scratch");
++  }
+ }
+ 
+ Executor::~Executor() {
+@@ -99,6 +115,9 @@ Executor::~Executor() {
+   (void)hipFree(scratch_);
+   (void)hipHostFree(tokens_);
+   (void)hipHostFree(argmax_);
++  (void)hipHostFree(tree_);
++  (void)hipHostFree(views_);
++  (void)hipFree(tail_);
+ }
+ 
+ std::uint32_t Executor::RingRows(std::uint32_t max_context) const {
+@@ -174,6 +193,10 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
+   for (const Run& run : runs) {
+     const KvView& view = run.cache->layers[index];
+     std::uint16_t* const q = q_half_ + row * c.QDim();
++    const bool tree = !run.parents.empty();
++    const std::uint32_t* depth = tree ? tree_ + row : nullptr;
++    std::uint16_t* const tail_v =
++        tree ? tail_ + TreeTailValues(kTreeMaxRows, c.num_kv_heads) : nullptr;
+     PrepareAttention({.q = q_ + row * c.QDim(),
+                       .k = k_ + row * c.KvDim(),
+                       .v = v_ + row * c.KvDim(),
+@@ -188,8 +211,20 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
+                       .q_gain = nullptr,
+                       .k_gain = nullptr,
+                       .turns = w.turns,
+-                      .int4_kv = !sliding},
++                      .int4_kv = !sliding,
++                      .depth = depth},
+                      stream_);
++    if (tree) {
++      BuildTreeTail({.cache = view,
++                     .tail_k = tail_,
++                     .tail_v = tail_v,
++                     .depth = depth,
++                     .ancestors = tree_ + max_rows_ + row * kTreeMaxRows,
++                     .rows = run.rows,
++                     .kv_heads = c.num_kv_heads,
++                     .first_position = run.first_position},
++                    stream_);
++    }
+     Attention({.q = q,
+                .gate = attn_gate_ + row * c.QDim(),
+                .cache = view,
+@@ -199,7 +234,11 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
+                .kv_heads = c.num_kv_heads,
+                .first_position = run.first_position,
+                .window = sliding ? c.sliding_window : 0,
+-               .segment = segment_},
++               .segment = segment_,
++               .depth = depth,
++               .tail_k = tree ? tail_ : nullptr,
++               .tail_v = tree ? tail_v : nullptr,
++               .tail_tile = run.first_position / kKeyTile},
+               stream_);
+     row += run.rows;
+   }
+@@ -269,7 +308,8 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
+                         .q_gain = nullptr,
+                         .k_gain = w.k_norm,
+                         .turns = draft_->turns,
+-                        .int4_kv = false},
++                        .int4_kv = false,
++                        .depth = run.parents.empty() ? nullptr : tree_ + row},
+                        stream_);
+       row += run.rows;
+     }
+@@ -301,6 +341,15 @@ bool Executor::Forward(std::span<const Run> runs,
+       if (input.row > run.rows || input.count > run.rows - input.row)
+         throw std::invalid_argument("muse_glimmer: input rows out of range");
+     }
++    if (!run.parents.empty()) {
++      if (tree_ == nullptr || run.parents.size() != run.rows ||
++          !run.inputs.empty())
++        throw std::invalid_argument("muse_glimmer: tree out of range");
++      for (std::uint32_t r = 1; r < run.rows; ++r) {
++        if (run.parents[r] >= r)
++          throw std::invalid_argument("muse_glimmer: tree out of order");
++      }
++    }
+     total += run.rows;
+   }
+   if (total != rows)
+@@ -310,8 +359,27 @@ bool Executor::Forward(std::span<const Run> runs,
+       throw std::invalid_argument("muse_glimmer: token out of range");
+   }
+   // The previous forward may still be reading the token buffer.
+-  Check(hipStreamSynchronize(stream_), "forward");
++  if (!capturing_)
++    Check(hipStreamSynchronize(stream_), "forward");
+   std::ranges::copy(tokens, tokens_);
++  if (tree_ != nullptr) {
++    std::uint32_t row = 0;
++    for (const Run& run : runs) {
++      for (std::uint32_t r = 0; r < run.rows; ++r, ++row) {
++        if (run.parents.empty())
++          continue;
++        // Depth, then the ancestors from the root down to the row itself.
++        const std::uint32_t d = r == 0 ? 0 : tree_[row - r + run.parents[r]] + 1;
++        tree_[row] = d;
++        std::uint32_t* chain = tree_ + max_rows_ + row * kTreeMaxRows;
++        for (std::uint32_t at = r, k = d;; at = run.parents[at], --k) {
++          chain[k] = at;
++          if (k == 0)
++            break;
++        }
++      }
++    }
++  }
+   EmbedTokens(model_.embedding, tokens_, x_, rows, c.rms_eps, stream_);
+   std::size_t first = 0;
+   for (const Run& run : runs) {
+@@ -350,6 +418,34 @@ bool Executor::Forward(std::span<const Run> runs,
+   return true;
+ }
+ 
++void Executor::Compact(KvCache& cache, std::uint32_t first_position,
++                       std::span<const std::uint8_t> path) {
++  if (tree_ == nullptr || path.size() > kTreeMaxRows)
++    throw std::invalid_argument("muse_glimmer: compaction out of range");
++  std::uint32_t* const moves = tree_ + max_rows_ * (kTreeMaxRows + 1);
++  std::uint32_t count = 0;
++  for (std::uint32_t i = 1; i < path.size(); ++i) {
++    if (path[i] <= path[i - 1])
++      throw std::invalid_argument("muse_glimmer: path out of order");
++    if (path[i] != i) {  // then path[i] > i, as for every later i
++      moves[2 * count] = i;
++      moves[2 * count + 1] = path[i];
++      ++count;
++    }
++  }
++  if (count == 0)
++    return;
++  const Config& c = model_.config;
++  std::uint32_t views = 0;
++  for (const KvView& view : cache.layers)
++    views_[views++] = {view.k, view.v, view.ring_tiles, c.num_kv_heads};
++  for (const KvView& view : cache.draft)
++    views_[views++] = {view.k, view.v, view.ring_tiles,
++                       draft_->config.num_kv_heads};
++  CompactKv(views_, views, moves, count, first_position, stream_);
++  Check(hipStreamSynchronize(stream_), "compaction");
++}
++
+ void Executor::SelectLogits(std::uint32_t row) {
+   if (row >= last_rows_)
+     throw std::invalid_argument("muse_glimmer: no such row");
+diff --git a/hip/executor.hpp b/hip/executor.hpp
+index b0df4d3..b317bad 100644
+--- a/hip/executor.hpp
++++ b/hip/executor.hpp
+@@ -78,6 +78,11 @@ public:
+     std::uint32_t rows;
+     std::uint32_t first_position;
+     std::span<const InputRows> inputs{};
++    /// A tree instead of consecutive tokens: the row of each row's parent,
++    /// before it; row 0 is the root. Row r then sits at position
++    /// first_position + its depth and sees only its ancestors, with the bits
++    /// the chain of them would give. Up to kTreeMaxRows rows.
++    std::span<const std::uint8_t> parents{};
+   };
+   /// Called after each layer but the last, which may still be running. False
+   /// abandons the forward.
+@@ -89,6 +94,11 @@ public:
+                std::uint32_t logit_rows, const Between& between = {});
+   /// Computes the logits of one row of the last Forward instead.
+   void SelectLogits(std::uint32_t row);
++  /// After a tree run at first_position: moves the keys and values of the
++  /// rows on `path` (path[i] at depth i, path[0] = 0) to consecutive
++  /// positions, in every layer and the drafter's, and waits.
++  void Compact(KvCache& cache, std::uint32_t first_position,
++               std::span<const std::uint8_t> path);
+   void Synchronize() const;
+ 
+   /// Receives the residual rows [rows][hidden] after each layer of every
+@@ -102,7 +112,13 @@ public:
+   /// Waits for the last Forward and returns the best token of each logit row.
+   [[nodiscard]] std::vector<std::int32_t> ReadArgmax();
+ 
++  /// For HIP graph capture: the stream Forward enqueues on, and whether
++  /// Forward skips its entry synchronize (illegal while capturing).
++  [[nodiscard]] hipStream_t Stream() const { return stream_; }
++  void SetCapturing(bool capturing) { capturing_ = capturing; }
++
+ private:
++  bool capturing_{false};
+   void Layer(std::span<const Run> runs, std::uint32_t index,
+              std::uint32_t rows);
+   /// Adds layer `index`'s output to the fused features; after the last one
+@@ -128,6 +144,11 @@ private:
+   DeviceActivations act_;
+   float *fused_{nullptr}, *fused_part_{nullptr};
+   DeviceActivations draft_act_;
++  // Tree runs. Host memory the device reads: depth [max_rows], ancestors
++  // [max_rows][kTreeMaxRows], then CompactKv's moves and views.
++  std::uint32_t* tree_{nullptr};
++  CompactView* views_{nullptr};
++  std::uint16_t* tail_{nullptr};  ///< Device: keys, then values.
+ };
+ 
+ }  // namespace gufo::models::muse_glimmer::rocm
+diff --git a/hip/layers.hip.cpp b/hip/layers.hip.cpp
+index 03b5e7d..809ebdf 100644
+--- a/hip/layers.hip.cpp
++++ b/hip/layers.hip.cpp
+@@ -223,7 +223,9 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
+   if (a.turns != nullptr) {
+ #pragma unroll
+     for (std::uint32_t e = 0; e < 2; ++e) {
+-      const double turns = position * a.turns[lane + 32 * e];
++      const std::uint32_t turned =
++          a.depth != nullptr ? a.first_position + a.depth[row] : position;
++      const double turns = turned * a.turns[lane + 32 * e];
+       sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
+                 &cosine[e]);
+     }
+diff --git a/hip/layers.hpp b/hip/layers.hpp
+index 0b843e3..7842bff 100644
+--- a/hip/layers.hpp
++++ b/hip/layers.hpp
+@@ -98,6 +98,9 @@ struct PrepareArgs {
+   /// queries unrotated.
+   const double* turns;
+   bool int4_kv;  ///< Trained INT4 rounding of keys and values.
++  /// Tree rows: row r turns as position first_position + depth[r], and its
++  /// slot stays first_position + r. Null for consecutive rows.
++  const std::uint32_t* depth{nullptr};
+ };
+ void PrepareAttention(const PrepareArgs& args, hipStream_t stream);
+ 
+@@ -117,6 +120,13 @@ struct AttentionArgs {
+   /// Positions per partial, a multiple of 16. Partials start at multiples of
+   /// it, so it must not change between calls whose rows should agree.
+   std::uint32_t segment;
++  /// Tree rows (null for consecutive ones): row r is at position
++  /// first_position + depth[r], and its key tiles from `tail_tile` on are
++  /// [r][kTreeTailTiles][kv_head] tiles of tail_k and tail_v (BuildTreeTail).
++  const std::uint32_t* depth{nullptr};
++  const std::uint16_t* tail_k{nullptr};
++  const std::uint16_t* tail_v{nullptr};
++  std::uint32_t tail_tile{0};
+ };
+ /// Up to kMaxGemvRows rows split their keys into partials, and a row's result
+ /// does not depend on the batch. Longer batches take one pass per row.
+@@ -125,6 +135,43 @@ void Attention(const AttentionArgs& args, hipStream_t stream);
+                                                  std::uint32_t max_keys,
+                                                  std::uint32_t segment);
+ 
++// Tree verify. Rows of a tree are written to consecutive slots, but each
++// attends the context and its ancestors only, exactly as the chain of its
++// ancestors would: its last key tiles are copied into place first.
++inline constexpr std::uint32_t kTreeMaxRows = 16;
++/// Tiles from first_position's on that tree rows can reach.
++inline constexpr std::uint32_t kTreeTailTiles = 2;
++struct TreeTailArgs {
++  KvView cache;
++  std::uint16_t* tail_k;  ///< [rows][kTreeTailTiles][kv_heads][tile]
++  std::uint16_t* tail_v;
++  const std::uint32_t* depth;      ///< [rows]
++  const std::uint32_t* ancestors;  ///< [rows][kTreeMaxRows], row r at depth[r]
++  std::uint32_t rows;
++  std::uint32_t kv_heads;
++  std::uint32_t first_position;
++};
++void BuildTreeTail(const TreeTailArgs& args, hipStream_t stream);
++[[nodiscard]] constexpr std::size_t TreeTailValues(std::uint32_t rows,
++                                                   std::uint32_t kv_heads) {
++  return std::size_t{rows} * kTreeTailTiles * kv_heads * kKeyTile * kHeadDim;
++}
++
++/// A layer's cache for CompactKv.
++struct CompactView {
++  std::uint16_t* k;
++  std::uint16_t* v;
++  std::uint32_t ring_tiles;
++  std::uint32_t kv_heads;
++};
++/// For every view, moves the keys and values of position first_position +
++/// moves[2 i + 1] to first_position + moves[2 i], in order: destinations and
++/// sources ascend, each source past its destination (a path's compaction).
++/// `views` and `moves` are device-readable; up to kTreeMaxRows moves.
++void CompactKv(const CompactView* views, std::uint32_t view_count,
++               const std::uint32_t* moves, std::uint32_t move_count,
++               std::uint32_t first_position, hipStream_t stream);
++
+ }  // namespace gufo::models::muse_glimmer::rocm
+ 
+ #endif  // GUFO_MODELS_MUSE_GLIMMER_HIP_LAYERS_HPP_
+diff --git a/runner.cpp b/runner.cpp
+index 4b7e1dd..93aa9eb 100644
+--- a/runner.cpp
++++ b/runner.cpp
+@@ -3,7 +3,9 @@
+ #include <hip/hip_runtime.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
++#include <cstdlib>
+ #include <ctime>
+ #include <exception>
+ #include <filesystem>
+@@ -128,7 +130,11 @@ std::vector<std::int32_t> EngineTokens(std::span<const Token> tokens) {
+ std::string Today() {
+   const std::time_t now = std::time(nullptr);
+   std::tm local{};
++#ifdef _WIN32
++  (void)localtime_s(&local, &now);
++#else
+   (void)localtime_r(&now, &local);
++#endif
+   char text[16];
+   return {text, std::strftime(text, sizeof(text), "%Y-%m-%d", &local)};
+ }
+@@ -156,6 +162,18 @@ public:
+       image_tokens_ = {.start = Special("<|image_start|>"),
+                        .patch = Special(kImagePlaceholder),
+                        .end = Special("<|image_end|>")};
++    if (engine_->has_drafter()) {
++      std::ostringstream text;
++      text << "draft verify: "
++           << (tree_nodes_ > 0 ? "tree of " + std::to_string(tree_nodes_) +
++                                     " drafts"
++                               : std::string("chains"))
++           << ", sampled " << (tree_sampled_ ? "trees" : "chains")
++           << ", temperature " << tree_temperature_
++           << (tree_chain_ ? ", chain-shaped (debug)" : "")
++           << (tree_stats_ ? ", stats" : "");
++      server::Logger::Info("muse", text.str());
++    }
+   }
+ 
+   [[nodiscard]] ext::TextRunnerDescriptor Descriptor() const override {
+@@ -685,6 +703,8 @@ private:
+       std::vector<std::int32_t> tokens;
+       DraftChain chain;
+       std::size_t drafted{0};
++      std::vector<std::uint8_t> parents;  ///< a tree when not empty
++      std::vector<float> confidence;      ///< DraftTree::confidence
+     };
+     std::vector<ext::TextDecodeStep> steps(decodes.size());
+     std::vector<Lane> lanes;
+@@ -725,7 +745,49 @@ private:
+         requests.push_back({&lane.state->session(), lane.tokens.front()});
+       }
+     }
+-    if (!requests.empty()) {
++    // A request alone verifies a tree of drafts.
++    const bool tree =
++        tree_nodes_ > 0 && requests.size() == 1 && lanes.size() == 1 &&
++        (tree_sampled_ ||
++         drafting.front()->sampler.config().temperature <= 0.0F);
++    if (tree) {
++      engine_->Draft(requests);
++      Lane& lane = *drafting.front();
++      const auto lattice = engine_->Lattice(0);
++      constexpr std::size_t k = rocm::kCandidates;
++      const std::size_t room = engine_->options().max_context -
++                               lane.state->session().position - 1;
++      const std::size_t drafts = std::min<std::size_t>(
++          {Engine::kMaxDrafts, lane.decode->max_tokens - 1, room});
++      const bool sampled = lane.sampler.config().temperature > 0.0F;
++      auto grown =
++          sampled ? GrowSampledTree({lattice.candidates, drafts * k},
++                                    {lattice.scores, drafts * k * k}, drafts,
++                                    k, std::min(tree_nodes_, room),
++                                    lane.sampler, calibration_[1])
++                  : GrowTree({lattice.candidates, drafts * k},
++                             {lattice.scores, drafts * k * k}, drafts, k,
++                             std::min(tree_nodes_, room), tree_temperature_);
++      if (tree_chain_) {  // debugging: the tree path with a chain
++        const auto chain = WalkLattice({lattice.candidates, drafts * k},
++                                       {lattice.scores, drafts * k * k},
++                                       std::min(drafts, tree_nodes_), k,
++                                       lane.sampler);
++        grown.tokens = chain.tokens;
++        grown.confidence.assign(chain.tokens.size(), -1.0F);
++        grown.parents.clear();
++        for (std::size_t i = 0; i < chain.tokens.size(); ++i)
++          grown.parents.push_back(static_cast<std::uint8_t>(i));
++      }
++      lane.drafted = grown.tokens.size();
++      lane.tokens.insert(lane.tokens.end(), grown.tokens.begin(),
++                         grown.tokens.end());
++      lane.parents.assign(1, 0);
++      lane.parents.insert(lane.parents.end(), grown.parents.begin(),
++                          grown.parents.end());
++      lane.confidence = std::move(grown.confidence);
++      lane.chain.tokens.assign(1, 0);  // drafted, for the backoff
++    } else if (!requests.empty()) {
+       engine_->Draft(requests);
+       std::vector<DraftChain> chains;
+       for (std::size_t i = 0; i < drafting.size(); ++i) {
+@@ -760,14 +822,28 @@ private:
+     std::vector<Engine::Sequence> sequences;
+     std::size_t rows = 0;
+     for (const Lane& lane : lanes) {
+-      sequences.push_back({&lane.state->session(), lane.tokens});
++      sequences.push_back(
++          {&lane.state->session(), lane.tokens, lane.parents});
+       rows += lane.tokens.size();
+     }
+     engine_->Verify(sequences);
+     std::size_t row = 0;
+     for (Lane& lane : lanes) {
+       try {
+-        KeepVerified(*lane.state, row, lane.tokens, lane.sampler, *lane.step);
++        if (lane.parents.empty()) {
++          KeepVerified(*lane.state, row, lane.tokens, lane.sampler,
++                       *lane.step);
++        } else {
++          Session& session = lane.state->session();
++          const std::uint32_t first = session.position;
++          std::vector<std::uint8_t> path;
++          KeepVerifiedTree(*lane.state, row, lane.tokens, lane.parents,
++                           lane.sampler, *lane.step, &path);
++          engine_->Compact(session, first, path);
++          NoteTree(path, lane.parents);
++          if (lane.sampler.config().temperature > 0.0F)
++            CalibrateTree(path, lane.parents, lane.confidence);
++        }
+         lane.decode->sampler.get().CopyDrawStateFrom(lane.sampler);
+       } catch (...) {
+         lane.step->failure = std::current_exception();
+@@ -781,6 +857,8 @@ private:
+       lane.step->draft_rounds = 1;
+       lane.step->draft_tokens = lane.drafted;
+       lane.step->draft_accepted_tokens = kept - 1;
++      if (!lane.parents.empty())
++        continue;
+       auto& calibration =
+           calibration_[lane.sampler.config().temperature > 0.0F ? 1 : 0];
+       for (std::size_t i = 0; i < std::min(lane.drafted, kept); ++i)
+@@ -817,6 +895,107 @@ private:
+     }
+   }
+ 
++  /// KeepVerified through a tree: from the anchor's row, down to the child
++  /// the sampler selects while there is one. `path` gets the rows passed.
++  void KeepVerifiedTree(State& state, std::size_t row,
++                        std::span<const std::int32_t> tokens,
++                        std::span<const std::uint8_t> parents,
++                        sampling::SamplerState& sampler,
++                        ext::TextDecodeStep& step,
++                        std::vector<std::uint8_t>* path) const {
++    std::size_t node = 0;
++    path->assign(1, 0);
++    for (;;) {
++      engine_->Accept(state.session(), row + node);
++      Commit(state, static_cast<TokenId>(tokens[node]));
++      const auto first_child =
++          std::find(parents.begin() + static_cast<std::ptrdiff_t>(node) + 1,
++                    parents.end(), static_cast<std::uint8_t>(node));
++      if (first_child == parents.end())
++        return;
++      const auto draws = sampler.SaveDrawState();
++      auto selection = SelectNext(state, sampler);
++      if (selection.stop) {
++        step.stop = true;
++        step.terminal_logprobs = std::move(selection.logprobs);
++        return;
++      }
++      std::size_t next = 0;
++      for (std::size_t c = node + 1; c < parents.size(); ++c) {
++        if (parents[c] == node &&
++            tokens[c] == static_cast<std::int32_t>(selection.token)) {
++          next = c;
++          break;
++        }
++      }
++      if (next == 0) {
++        sampler.RestoreDrawState(draws);
++        return;
++      }
++      sampler.Accept(selection.token);
++      step.selections.push_back(std::move(selection));
++      node = next;
++      path->push_back(static_cast<std::uint8_t>(next));
++    }
++  }
++
++  /// A sampled tree's coupled draws along the accepted path teach the
++  /// sampled calibration, as a chain's drafts do.
++  void CalibrateTree(std::span<const std::uint8_t> path,
++                     std::span<const std::uint8_t> parents,
++                     std::span<const float> confidence) const {
++    for (std::size_t i = 0; i < path.size(); ++i) {
++      for (std::size_t c = path[i] + 1u; c < parents.size(); ++c) {
++        if (parents[c] != path[i] || confidence[c - 1] < 0.0F)
++          continue;
++        calibration_[1].Observe(confidence[c - 1],
++                                i + 1 < path.size() && path[i + 1] == c);
++        break;
++      }
++    }
++  }
++
++  /// With MUSE_TREE_STATS set: accepted depths and the sibling rank of each
++  /// accepted draft, logged every 200 trees.
++  void NoteTree(std::span<const std::uint8_t> path,
++                std::span<const std::uint8_t> parents) const {
++    if (!tree_stats_)
++      return;
++    ++tree_rounds_;
++    tree_depths_[std::min<std::size_t>(path.size() - 1, 15)] += 1;
++    for (std::size_t i = 1; i < path.size(); ++i) {
++      std::size_t rank = 0;
++      for (std::size_t c = path[i - 1] + 1u; c < path[i]; ++c)
++        rank += parents[c] == path[i - 1] ? 1 : 0;
++      tree_ranks_[std::min<std::size_t>(rank, 3)] += 1;
++    }
++    if (tree_rounds_ % 200 != 0)
++      return;
++    std::ostringstream text;
++    text << "tree: " << tree_rounds_ << " rounds; accepted depth";
++    for (const auto n : tree_depths_)
++      text << ' ' << n;
++    text << "; sibling rank 0/1/2/3+";
++    for (const auto n : tree_ranks_)
++      text << ' ' << n;
++    server::Logger::Info("muse", text.str());
++  }
++
++  static std::string Env(const char* name) {
++#ifdef _WIN32
++    char* value = nullptr;
++    std::size_t size = 0;
++    if (_dupenv_s(&value, &size, name) != 0 || value == nullptr)
++      return {};
++    std::string out(value);
++    std::free(value);
++    return out;
++#else
++    const char* value = std::getenv(name);
++    return value != nullptr ? value : "";
++#endif
++  }
++
+   static hip::ComponentCacheHooks Hooks() {
+     hip::ComponentCacheHooks out;
+     out.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
+@@ -847,6 +1026,26 @@ private:
+   /// steps one at a time.
+   mutable DraftCalibration calibration_[2] = {DraftCalibration(false),
+                                               DraftCalibration(true)};
++  /// Greedy tree verify: drafts per tree (MUSE_TREE_NODES, 0 for chains) and
++  /// the drafter's temperature for choosing them (MUSE_TREE_TEMPERATURE).
++  std::size_t tree_nodes_ = [] {
++    const std::string value = Env("MUSE_TREE_NODES");
++    return value.empty() ? std::size_t{Engine::kMaxVerifyRows - 1}
++                         : std::min<std::size_t>(
++                               std::strtoul(value.c_str(), nullptr, 10),
++                               Engine::kMaxVerifyRows - 1);
++  }();
++  double tree_temperature_ = [] {
++    const std::string value = Env("MUSE_TREE_TEMPERATURE");
++    return value.empty() ? 1.0 : std::max(0.05, std::strtod(value.c_str(), nullptr));
++  }();
++  bool tree_stats_ = !Env("MUSE_TREE_STATS").empty();
++  bool tree_chain_ = Env("MUSE_TREE_SHAPE") == "chain";
++  /// Sampled requests too (MUSE_TREE_SAMPLED=0 keeps them on chains).
++  bool tree_sampled_ = Env("MUSE_TREE_SAMPLED") != "0";
++  mutable std::size_t tree_rounds_{0};
++  mutable std::array<std::size_t, 16> tree_depths_{};
++  mutable std::array<std::size_t, 4> tree_ranks_{};
+ };
+ 
+ /// Everything a checkpoint's meaning depends on. Without `artifact` it names
+diff --git a/tests/draft_policy_test.cpp b/tests/draft_policy_test.cpp
+index 38f2ea5..9473e86 100644
+--- a/tests/draft_policy_test.cpp
++++ b/tests/draft_policy_test.cpp
+@@ -89,7 +89,22 @@ void TestBackoff() {
+ 
+ }  // namespace
+ 
++/// The likeliest paths, depth-first with the likelier child first.
++void TestTree() {
++  const auto three = GrowTree(kCandidates, kScores, 2, 3, 3, 1.0);
++  CHECK((three.tokens == std::vector<std::int32_t>{10, 21, 11}));
++  CHECK((three.parents == std::vector<std::uint8_t>{0, 1, 0}));
++  const auto four = GrowTree(kCandidates, kScores, 2, 3, 4, 1.0);
++  CHECK((four.tokens == std::vector<std::int32_t>{10, 21, 11, 20}));
++  CHECK((four.parents == std::vector<std::uint8_t>{0, 1, 0, 3}));
++  // One position deep: siblings only.
++  const auto flat = GrowTree(kCandidates, kScores, 1, 3, 15, 1.0);
++  CHECK((flat.tokens == std::vector<std::int32_t>{10, 11, 12}));
++  CHECK((flat.parents == std::vector<std::uint8_t>{0, 0, 0}));
++}
++
+ int main() {
++  TestTree();
+   TestGreedy();
+   TestCoupled();
+   TestWidths();
+diff --git a/tests/draft_probe.cpp b/tests/draft_probe.cpp
+index c16738f..0bbfaab 100644
+--- a/tests/draft_probe.cpp
++++ b/tests/draft_probe.cpp
+@@ -9,6 +9,8 @@
+ //   of one token, of 8 and of 16, and 16 drafts, with pauses between them.
+ // draft_probe MODEL_DIR DRAFT_DIR exact PROMPT...
+ //   Whether forwards of several tokens give the bits of one token at a time.
++// draft_probe MODEL_DIR DRAFT_DIR tree PROMPTS_TSV OUT
++//   Greedy replies and the drafter lattice at every reply position.
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+@@ -26,8 +28,10 @@
+ #include <vector>
+ 
+ #include "chat_template.hpp"
++#include "draft_policy.hpp"
+ #include "hip/drafter.hpp"
+ #include "hip/executor.hpp"
++#include "hip/packed_gemm.hpp"
+ #include "reference.hpp"
+ #include "tokenizer.hpp"
+ 
+@@ -119,6 +123,166 @@ double Time(const Run& run) {
+   return times[times.size() / 2];
+ }
+ 
++/// Each projection of layer 0 and the output head alone: ms per launch and
++/// weight GB/s, for 1 and 16 rows, against one whole forward.
++void Kernels(const rocm::DeviceModel& model) {
++  const Config& c = model.config;
++  const auto check = [](hipError_t status, const char* what) {
++    if (status != hipSuccess)
++      throw std::runtime_error(std::string(what) + ": " +
++                               hipGetErrorString(status));
++  };
++  hipStream_t stream{};
++  check(hipStreamCreate(&stream), "stream");
++  const std::size_t max_cols = std::max(c.hidden_size, c.ffn_size);
++  rocm::DeviceActivations act;
++  check(hipMalloc(&act.codes, 16 * max_cols), "codes");
++  check(hipMalloc(&act.sums, 16 * max_cols / 256 * sizeof(float)), "sums");
++  check(hipMalloc(&act.scale, 16 * sizeof(float)), "scale");
++  check(hipMemset(act.codes, 0x11, 16 * max_cols), "codes");
++  check(hipMemset(act.sums, 0, 16 * max_cols / 256 * sizeof(float)), "sums");
++  check(hipMemset(act.scale, 0, 16 * sizeof(float)), "scale");
++  float* y{};
++  check(hipMalloc(&y, std::size_t{16} * c.vocab_size * sizeof(float) * 2),
++        "outputs");
++  const auto bytes = [](const rocm::DeviceMatrix& m) {
++    return double(m.rows) * m.cols / 2 + double(m.rows) * m.cols / 256 * 4;
++  };
++  const rocm::DeviceLayer& w = model.layers[0];
++  struct Case {
++    const char* name;
++    std::vector<const rocm::DeviceMatrix*> mats;
++  };
++  const Case cases[] = {{"q+k+v+gate", {&w.q, &w.k, &w.v, &w.attn_gate}},
++                        {"o", {&w.o}},
++                        {"ffn gate+up", {&w.ffn_gate, &w.ffn_up}},
++                        {"ffn down", {&w.ffn_down}},
++                        {"lm_head", {&model.lm_head}}};
++  hipEvent_t a{}, b{};
++  check(hipEventCreate(&a), "event");
++  check(hipEventCreate(&b), "event");
++  double layer_ms[2] = {0, 0};
++  double head_ms[2] = {0, 0};
++  for (const Case& k : cases) {
++    double total_bytes = 0;
++    for (const auto* m : k.mats)
++      total_bytes += bytes(*m);
++    for (int r = 0; r < 2; ++r) {
++      const std::uint32_t rows = r == 0 ? 1 : 16;
++      const auto launch = [&] {
++        std::size_t offset = 0;
++        const auto* m = k.mats.data();
++        float* out = y;
++        // Separate outputs, as in the forward.
++        float* o0 = out;
++        float* o1 = o0 + std::size_t{16} * m[0]->rows;
++        float* o2 = k.mats.size() > 1 ? o1 + std::size_t{16} * m[1]->rows : o1;
++        float* o3 = k.mats.size() > 2 ? o2 + std::size_t{16} * m[2]->rows : o2;
++        (void)offset;
++        switch (k.mats.size()) {
++          case 1: rocm::Project({{*m[0], o0}}, act, rows, stream); break;
++          case 2:
++            rocm::Project({{*m[0], o0}, {*m[1], o1}}, act, rows, stream);
++            break;
++          default:
++            rocm::Project({{*m[0], o0}, {*m[1], o1}, {*m[2], o2}, {*m[3], o3}},
++                          act, rows, stream);
++        }
++      };
++      for (int i = 0; i < 5; ++i)
++        launch();
++      constexpr int kReps = 60;
++      check(hipEventRecord(a, stream), "record");
++      for (int i = 0; i < kReps; ++i)
++        launch();
++      check(hipEventRecord(b, stream), "record");
++      check(hipEventSynchronize(b), "sync");
++      float ms = 0;
++      check(hipEventElapsedTime(&ms, a, b), "elapsed");
++      const double per = ms / kReps;
++      std::printf("%-12s rows %2u: %.3f ms, %.1f GB/s (%.1f MB)\n", k.name,
++                  rows, per, total_bytes / per / 1e6, total_bytes / 1e6);
++      if (std::string_view(k.name) == "lm_head")
++        head_ms[r] = per;
++      else
++        layer_ms[r] += per;
++    }
++  }
++  for (int r = 0; r < 2; ++r)
++    std::printf("rows %2d: projections x %u layers + head = %.1f ms\n",
++                r == 0 ? 1 : 16, c.num_layers,
++                layer_ms[r] * c.num_layers + head_ms[r]);
++  check(hipFree(y), "free");
++  check(hipFree(act.codes), "free");
++  check(hipFree(act.sums), "free");
++  check(hipFree(act.scale), "free");
++  check(hipStreamDestroy(stream), "stream");
++}
++
++/// Launch overhead: CPU time to enqueue a forward, its eager time, and the
++/// same forward replayed as one HIP graph, at depth 2,048.
++void Graph(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
++  constexpr std::uint32_t kPass = 2048;
++  constexpr std::uint32_t kContext = 2 * kPass;
++  rocm::Executor prefill(model, kPass, 1, kContext, &draft);
++  rocm::Executor decode(model, 16, 16, kContext, &draft);
++  std::string error;
++  const auto cache = prefill.CreateCache(kContext, &error);
++  if (!cache)
++    throw std::runtime_error(error);
++  std::vector<std::int32_t> tokens(kPass);
++  for (std::size_t i = 0; i < tokens.size(); ++i)
++    tokens[i] = static_cast<std::int32_t>(1000 + i * 7919 % 100000);
++  prefill.Forward(*cache, tokens, 0, 1);
++  prefill.Synchronize();
++  const auto check = [](hipError_t status, const char* what) {
++    if (status != hipSuccess)
++      throw std::runtime_error(std::string(what) + ": " +
++                               hipGetErrorString(status));
++  };
++  for (const std::uint32_t rows : {1U, 8U, 16U}) {
++    const auto forward = [&] {
++      decode.Forward(*cache, std::span(tokens).first(rows), kPass, rows);
++    };
++    const double eager = Time([&] {
++      forward();
++      decode.Synchronize();
++    });
++    std::vector<double> enqueue;
++    for (int i = 0; i < 15; ++i) {
++      decode.Synchronize();
++      const auto start = Clock::now();
++      forward();
++      enqueue.push_back(
++          std::chrono::duration<double, std::milli>(Clock::now() - start)
++              .count());
++      decode.Synchronize();
++    }
++    std::ranges::sort(enqueue);
++    decode.SetCapturing(true);
++    check(hipStreamBeginCapture(decode.Stream(), hipStreamCaptureModeRelaxed),
++          "begin capture");
++    forward();
++    hipGraph_t graph{};
++    check(hipStreamEndCapture(decode.Stream(), &graph), "end capture");
++    decode.SetCapturing(false);
++    std::size_t nodes = 0;
++    check(hipGraphGetNodes(graph, nullptr, &nodes), "graph nodes");
++    hipGraphExec_t exec{};
++    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
++          "instantiate");
++    const double replay = Time([&] {
++      check(hipGraphLaunch(exec, decode.Stream()), "graph launch");
++      check(hipStreamSynchronize(decode.Stream()), "graph sync");
++    });
++    std::printf("rows %2u: eager %.2f ms, enqueue %.2f ms, graph %.2f ms "
++                "(%zu nodes)\n",
++                rows, eager, enqueue[enqueue.size() / 2], replay, nodes);
++    check(hipGraphExecDestroy(exec), "destroy exec");
++    check(hipGraphDestroy(graph), "destroy graph");
++  }
++}
++
+ void Bench(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
+   constexpr std::uint32_t kPass = 2048;
+   constexpr std::uint32_t kContext = 32768 + 2 * kPass;
+@@ -300,6 +464,240 @@ void Exact(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
+   }
+ }
+ 
++/// For tree verify: each prompt's greedy reply and the drafter's whole lattice
++/// at every position of it, to OUT (binary; read by tools/tree_sim.py).
++void Tree(const rocm::DeviceModel& model, const rocm::DraftModel& device_draft,
++          const DraftConfig& config, const Tokenizer& tokenizer,
++          const char* prompts_path, const char* out_path) {
++  const std::size_t block = config.block_size;
++  const std::size_t top_k = config.top_k;
++  std::ifstream prompts(prompts_path);
++  std::ofstream out(out_path, std::ios::binary);
++  if (!prompts || !out)
++    throw std::runtime_error("tree: cannot open the files");
++  const auto put = [&](const void* data, std::size_t bytes) {
++    out.write(static_cast<const char*>(data),
++              static_cast<std::streamsize>(bytes));
++  };
++  const auto put32 = [&](std::int32_t v) { put(&v, 4); };
++  rocm::Drafter drafter(model, device_draft, 1);
++  std::string line;
++  while (std::getline(prompts, line)) {
++    if (!line.empty() && line.back() == '\r')
++      line.pop_back();
++    const auto tab = line.find('\t');
++    if (tab == std::string::npos)
++      continue;
++    const std::string name = line.substr(0, tab);
++    const auto start = Clock::now();
++    const Text text = Reply(model, tokenizer, line.substr(tab + 1));
++    const auto size = static_cast<std::uint32_t>(text.tokens.size());
++    rocm::Executor executor(model, size, 1, size, &device_draft);
++    std::string error;
++    const auto cache = executor.CreateCache(size, &error);
++    if (!cache)
++      throw std::runtime_error(error);
++    put32(0x54524545);
++    put32(static_cast<std::int32_t>(name.size()));
++    put(name.data(), name.size());
++    put32(static_cast<std::int32_t>(block));
++    put32(static_cast<std::int32_t>(top_k));
++    put32(static_cast<std::int32_t>(text.prompt));
++    put32(static_cast<std::int32_t>(size));
++    put(text.tokens.data(), size * 4);
++    const auto first = static_cast<std::uint32_t>(text.prompt);
++    const std::uint32_t last = size - 1;  // a draft needs a next token
++    put32(static_cast<std::int32_t>(last - first));
++    std::uint32_t done = 0;
++    for (std::uint32_t at = first; at < last; ++at) {
++      if (at > done)
++        executor.Forward(
++            *cache, std::span(text.tokens).subspan(done, at - done), done, 0);
++      executor.Synchronize();
++      done = at;
++      const rocm::Drafter::Request request{cache.get(), at, text.tokens[at]};
++      drafter.Draft(std::span(&request, 1));
++      const auto lattice = drafter.Lattice(0);
++      put32(static_cast<std::int32_t>(at));
++      put(lattice.candidates, (block - 1) * top_k * 4);
++      put(lattice.scores, (block - 1) * top_k * top_k * 4);
++    }
++    out.flush();
++    std::printf("%s: %zu + %u tokens, %.1f s\n", name.c_str(), text.prompt,
++                size - first,
++                std::chrono::duration<double>(Clock::now() - start).count());
++    std::fflush(stdout);
++  }
++}
++
++/// Tree verify against one token at a time: decodes the reply through drafted
++/// trees, as serving does, and compares every accepted row's residual after
++/// each layer (with `layers`) and its logits with a forward of one token.
++void TreeExact(const rocm::DeviceModel& model, const rocm::DraftModel& draft,
++               const Text& text, bool layers) {
++  const auto prompt = static_cast<std::uint32_t>(text.prompt);
++  const std::uint32_t count =
++      std::min<std::uint32_t>(kReply, text.tokens.size() - prompt);
++  constexpr std::uint32_t context = 32768;
++  const std::size_t vocab = model.config.vocab_size;
++  const std::size_t hidden = model.config.hidden_size;
++  rocm::Executor prefill(model, prompt, 1, context, &draft);
++  rocm::Executor decode(model, 16, 16, context, &draft);
++  rocm::Drafter drafter(model, draft, 1);
++  std::string error;
++  const auto cache = prefill.CreateCache(context, &error);
++  if (!cache)
++    throw std::runtime_error(error);
++  using Hashes = std::vector<std::vector<std::size_t>>;
++  Hashes rows_seen;
++  const auto add = [&](const float* rows, std::size_t count_rows,
++                       std::size_t cols) {
++    for (std::size_t r = 0; r < count_rows; ++r)
++      rows_seen[r].push_back(std::hash<std::string_view>{}(
++          {reinterpret_cast<const char*>(rows + r * cols),
++           cols * sizeof(float)}));
++  };
++  if (layers)
++    decode.SetTap([&](std::uint32_t, const float* x, std::uint32_t rows,
++                      hipStream_t stream) {
++      std::vector<float> host(rows * hidden);
++      if (hipStreamSynchronize(stream) != hipSuccess ||
++          hipMemcpy(host.data(), x, host.size() * sizeof(float),
++                    hipMemcpyDeviceToHost) != hipSuccess)
++        throw std::runtime_error("reading residuals");
++      add(host.data(), rows, hidden);
++    });
++  const auto start = [&](int fill) {
++    if (hipMemset(cache->allocation, fill, cache->bytes) != hipSuccess)
++      throw std::runtime_error("filling the cache");
++    prefill.Forward(*cache, std::span(text.tokens).first(prompt), 0, 1);
++    prefill.Synchronize();
++  };
++  // One token at a time.
++  Hashes want(count);
++  start(0);
++  std::vector<float> logits;
++  for (std::uint32_t at = 0; at < count; ++at) {
++    rows_seen.assign(1, {});
++    decode.Forward(*cache, std::span(text.tokens).subspan(prompt + at, 1),
++                   prompt + at, 1);
++    decode.ReadLogits(&logits);
++    add(logits.data(), 1, vocab);
++    want[at] = std::move(rows_seen[0]);
++  }
++  // Trees.
++  start(0x7A);
++  std::size_t checked = 0, branched = 0, differ = 0, rounds = 0;
++  for (std::uint32_t at = 0; at + 1 < count;) {
++    const std::uint32_t p0 = prompt + at;
++    const rocm::Drafter::Request request{cache.get(), p0, text.tokens[p0]};
++    drafter.Draft(std::span(&request, 1));
++    const auto lattice = drafter.Lattice(0);
++    constexpr std::size_t k = rocm::kCandidates;
++    const std::size_t drafts = std::min<std::size_t>(15, count - 1 - at);
++    const DraftTree tree =
++        GrowTree({lattice.candidates, drafts * k},
++                 {lattice.scores, drafts * k * k}, drafts, k, 15, 1.0);
++    std::vector<std::int32_t> tokens{text.tokens[p0]};
++    tokens.insert(tokens.end(), tree.tokens.begin(), tree.tokens.end());
++    std::vector<std::uint8_t> parents{0};
++    parents.insert(parents.end(), tree.parents.begin(), tree.parents.end());
++    const rocm::Executor::Run run{
++        .cache = cache.get(),
++        .rows = static_cast<std::uint32_t>(tokens.size()),
++        .first_position = p0,
++        .parents = parents};
++    rows_seen.assign(tokens.size(), {});
++    decode.Forward(std::span(&run, 1), tokens,
++                   static_cast<std::uint32_t>(tokens.size()));
++    decode.ReadLogits(&logits);
++    add(logits.data(), tokens.size(), vocab);
++    std::vector<std::uint8_t> path{0};
++    for (;;) {
++      const std::size_t depth = path.size() - 1;
++      const std::uint8_t row = path.back();
++      ++checked;
++      branched += row != depth ? 1 : 0;
++      if (rows_seen[row] != want[at + depth]) {
++        const auto entry =
++            std::ranges::mismatch(rows_seen[row], want[at + depth]).in1 -
++            rows_seen[row].begin();
++        if (differ++ < 12)
++          std::printf("  differs: position %u, depth %zu, row %u of %zu, "
++                      "p0 %% 16 = %u, entry %td\n",
++                      p0 + unsigned(depth), depth, unsigned(row),
++                      tokens.size(), p0 % 16, entry);
++      }
++      if (at + depth + 1 >= count)
++        break;
++      std::uint8_t next = 0;
++      for (std::size_t c = row + 1u; c < parents.size(); ++c) {
++        if (parents[c] == row &&
++            tokens[c] == text.tokens[p0 + depth + 1]) {
++          next = static_cast<std::uint8_t>(c);
++          break;
++        }
++      }
++      if (next == 0)
++        break;
++      path.push_back(next);
++    }
++    decode.Compact(*cache, p0, path);
++    at += static_cast<std::uint32_t>(path.size());
++    ++rounds;
++  }
++  decode.SetTap({});
++  std::printf("%s: %zu rows checked in %zu trees, %zu off the first chain; "
++              "%zu differ\n",
++              layers ? "by layer" : "logits", checked, rounds, branched,
++              differ);
++}
++
++/// What a tree adds to a 16-row forward at depth 2,048: the same rows as a
++/// chain, as a wide tree, and the compaction of a path off the first chain.
++void TreeCost(const rocm::DeviceModel& model, const rocm::DraftModel& draft) {
++  constexpr std::uint32_t kContext = 4096, kDepth = 2048;
++  rocm::Executor prefill(model, kDepth, 1, kContext, &draft);
++  rocm::Executor decode(model, 16, 16, kContext, &draft);
++  std::string error;
++  const auto cache = prefill.CreateCache(kContext, &error);
++  if (!cache)
++    throw std::runtime_error(error);
++  std::vector<std::int32_t> tokens(kDepth);
++  for (std::uint32_t i = 0; i < kDepth; ++i)
++    tokens[i] = static_cast<std::int32_t>(1000 + i * 7 % 5000);
++  prefill.Forward(*cache, tokens, 0, 1);
++  prefill.Synchronize();
++  const std::vector<std::int32_t> rows(16, 1234);
++  // A wide tree: four children of the root, each with a chain of 2 to 4.
++  const std::vector<std::uint8_t> wide{0, 0, 1, 2, 0, 4, 5, 0, 7, 8, 9,
++                                       0, 11, 12, 13, 14};
++  std::vector<std::uint8_t> chain(16);
++  for (std::uint8_t i = 1; i < 16; ++i)
++    chain[i] = static_cast<std::uint8_t>(i - 1);
++  const std::vector<std::uint8_t>* shapes[] = {nullptr, &chain, &wide};
++  const char* names[] = {"consecutive", "tree code, chain shape", "wide tree"};
++  for (int repeat = 0; repeat < 2; ++repeat) {
++    for (int s = 0; s < 3; ++s) {
++      const rocm::Executor::Run run{
++          .cache = cache.get(),
++          .rows = 16,
++          .first_position = kDepth,
++          .parents = shapes[s] != nullptr
++                         ? std::span<const std::uint8_t>(*shapes[s])
++                         : std::span<const std::uint8_t>{}};
++      const double ms = Time([&] {
++        decode.Forward(std::span(&run, 1), rows, 16);
++        decode.Synchronize();
++      });
++      std::printf("16 rows, %s: %.2f ms\n", names[s], ms);
++    }
++    const std::vector<std::uint8_t> path{0, 11, 12, 13, 14};
++    const double compact = Time([&] { decode.Compact(*cache, kDepth, path); });
++    std::printf("compaction of 4 moves: %.3f ms\n", compact);
++  }
++}
++
+ /// The chain of best scores through a block.
+ std::vector<std::int32_t> Chain(std::span<const std::int32_t> candidates,
+                                 const float* scores, std::size_t top_k) {
+@@ -318,8 +716,10 @@ std::vector<std::int32_t> Chain(std::span<const std::int32_t> candidates,
+ 
+ int main(int argc, char** argv) {
+   const std::string_view mode = argc > 3 ? argv[3] : "";
+-  if (mode != "bench" && (mode != "trace" || argc != 5) &&
+-      (mode != "exact" || argc < 5) && (mode != "reference" || argc < 6)) {
++  if (mode != "bench" && mode != "graph" && mode != "kernels" && (mode != "trace" || argc != 5) &&
++      (mode != "exact" || argc < 5) && (mode != "reference" || argc < 6) &&
++      (mode != "tree" || argc != 6) && (mode != "treeexact" || argc < 5) &&
++      mode != "treecost") {
+     std::fprintf(stderr,
+                  "usage: %s MODEL_DIR DRAFT_DIR reference POSITIONS PROMPT...\n"
+                  "       %s MODEL_DIR DRAFT_DIR bench\n"
+@@ -342,6 +742,14 @@ int main(int argc, char** argv) {
+         model ? rocm::DraftModel::Upload(*draft, &error) : nullptr;
+     if (!device_draft)
+       throw std::runtime_error(error);
++    if (mode == "kernels") {
++      Kernels(*model);
++      return 0;
++    }
++    if (mode == "graph") {
++      Graph(*model, *device_draft);
++      return 0;
++    }
+     if (mode == "bench") {
+       Bench(*model, *device_draft);
+       return 0;
+@@ -350,6 +758,22 @@ int main(int argc, char** argv) {
+       Trace(*model, *device_draft, std::strtoul(argv[4], nullptr, 10));
+       return 0;
+     }
++    if (mode == "treecost") {
++      TreeCost(*model, *device_draft);
++      return 0;
++    }
++    if (mode == "treeexact") {
++      for (int p = 4; p < argc; ++p) {
++        const Text text = Reply(*model, *tokenizer, argv[p]);
++        TreeExact(*model, *device_draft, text, false);
++        TreeExact(*model, *device_draft, text, true);
++      }
++      return 0;
++    }
++    if (mode == "tree") {
++      Tree(*model, *device_draft, draft->config, *tokenizer, argv[4], argv[5]);
++      return 0;
++    }
+     if (mode == "exact") {
+       for (int p = 4; p < argc; ++p)
+         Exact(*model, *device_draft, Reply(*model, *tokenizer, argv[p]));
+diff --git a/tests/executor_test.cpp b/tests/executor_test.cpp
+index ccf606a..fdcde55 100644
+--- a/tests/executor_test.cpp
++++ b/tests/executor_test.cpp
+@@ -112,5 +112,58 @@ int main() {
+     CHECK(std::memcmp(again.data(), &decoded[565 * kVocab],
+                       again.size() * sizeof(float)) == 0);
+   }
++
++  // Trees: random trees with the text's path somewhere in them, then
++  // compaction of that path; its rows must have the bits of one token at a
++  // time, past the ring's wraps and in noise.
++  rocm::Executor tree(*model, 16, 16, kContext);
++  for (int trial = 0; trial < 3; ++trial) {
++    const auto cache = tree.CreateCache(kContext, &error);
++    CHECK(cache);
++    std::vector<std::uint16_t> noise(cache->bytes / 2);
++    for (auto& value : noise)
++      value = static_cast<std::uint16_t>(random() % 0x7800U);
++    CHECK(hipMemcpy(cache->allocation, noise.data(), cache->bytes,
++                    hipMemcpyHostToDevice) == hipSuccess);
++    std::size_t moved = 0;
++    for (std::uint32_t t = 0; t + 1 < tokens.size();) {
++      const auto rows = static_cast<std::uint32_t>(
++          std::min<std::size_t>(1 + random() % 16, tokens.size() - t));
++      std::vector<std::uint8_t> parents(rows, 0);
++      std::vector<std::int32_t> drafted(rows);
++      for (std::uint32_t r = 1; r < rows; ++r) {
++        const std::uint32_t reach = trial == 0 ? r : std::min(r, 3U);
++        parents[r] = static_cast<std::uint8_t>(r - 1 - random() % reach);
++      }
++      for (auto& token : drafted)
++        token = static_cast<std::int32_t>(random() % kVocab);
++      // The text along the path to a random row.
++      std::vector<std::uint8_t> path;
++      for (auto r = static_cast<std::uint8_t>(random() % rows);;
++           r = parents[r]) {
++        path.insert(path.begin(), r);
++        if (r == 0)
++          break;
++      }
++      for (std::size_t i = 0; i < path.size(); ++i)
++        drafted[path[i]] = tokens[t + i];
++      const rocm::Executor::Run step{.cache = cache.get(),
++                                     .rows = rows,
++                                     .first_position = t,
++                                     .parents = parents};
++      tree.Forward(std::span(&step, 1), drafted, rows);
++      std::vector<float> logits;
++      tree.ReadLogits(&logits);
++      for (std::size_t i = 0; i < path.size(); ++i) {
++        CHECK(std::memcmp(&logits[path[i] * kVocab],
++                          &decoded[(t + i) * kVocab],
++                          kVocab * sizeof(float)) == 0);
++        moved += path[i] != i ? 1 : 0;
++      }
++      tree.Compact(*cache, t, path);
++      t += static_cast<std::uint32_t>(path.size());
++    }
++    CHECK(moved > 50);
++  }
+   return 0;
+ }
+diff --git a/tests/tiny_model.hpp b/tests/tiny_model.hpp
+index 1040d5b..967994f 100644
+--- a/tests/tiny_model.hpp
++++ b/tests/tiny_model.hpp
+@@ -1,7 +1,12 @@
+ #ifndef GUFO_MODELS_MUSE_GLIMMER_TESTS_TINY_MODEL_HPP_
+ #define GUFO_MODELS_MUSE_GLIMMER_TESTS_TINY_MODEL_HPP_
+ 
++#ifdef _WIN32
++#include <process.h>
++#define getpid _getpid
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include <cstdint>
+ #include <cstring>

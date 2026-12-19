@@ -1,0 +1,7 @@
+franzmoca_repo=https://github.com/franzmoca/muse-glimmer-gufo-extension.git
+franzmoca_commit=ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf
+gufo_repo=https://github.com/gufo-org/gufo.git
+gufo_commit=e9410e0c75839786e7c9e194cc5f345b473b94ec
+rocm_windows_version=10.1.0
+clang_version=24.0.0git (d6f6cb691863e9258034ab48c1dfce21689d5606)
+target_arch=gfx1151
