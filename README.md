@@ -4,6 +4,10 @@ Windows 11 + AMD Radeon 8060S (`gfx1151`, ASUS ROG Flow Z13 Balanced 93 W) patch
 diagnostics, and benchmarks for **Meta Muse Glimmer 1.5 30B INT4** with DFlash-2
 speculative decoding.
 
+**Start here:** [Build the released patches](BUILD-WINDOWS.md) · [Try the experimental snapshot](EXPERIMENTAL.md) · [Use Muse with my Pi desktop client](https://github.com/olishoc/Universal-Agent-Desktop/blob/main/docs/muse-glimmer.md)
+
+The new **experimental** patch adds a parallel load cache, wider GPU weight staging and a dynamic PCA shortlist for the drafter. It is an alternative to the released patches, **not** a new stable release. The target still scores the full vocabulary. Ragged concurrent trees remain off pending end-to-end correctness checks. [Measurements, limitations and ways to contribute →](EXPERIMENTAL.md)
+
 > **Important disambiguation:** This repository targets
 > [`franzmoca/muse-glimmer-gufo-extension`](https://github.com/franzmoca/muse-glimmer-gufo-extension)
 > (MIT license, Meta's official INT4 safetensors release), **not**

@@ -25,9 +25,13 @@ per shell session (as `scripts\build-target.cmd` does).
 
 ```bat
 git -C "%FRANZ_DIR%" checkout ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf
-git -C "%FRANZ_DIR%" apply --check patches\franz-windows-tree-verify.diff
-git -C "%FRANZ_DIR%" apply patches\franz-windows-tree-verify.diff
+rem Run from the root of this patch repository. Choose exactly ONE patch.
+set "PATCH=%CD%\patches\franz-windows-v020.diff"
+git -C "%FRANZ_DIR%" apply --check "%PATCH%"
+git -C "%FRANZ_DIR%" apply "%PATCH%"
 ```
+
+For the original tree-only version use `franz-windows-tree-verify.diff` instead. For the [research snapshot](EXPERIMENTAL.md) use `franz-windows-experimental.diff` with a separate clean checkout and build directory. Never stack these full patches.
 
 ## 2. Configure & Build
 
