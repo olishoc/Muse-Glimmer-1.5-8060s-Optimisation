@@ -11,6 +11,16 @@ speculative decoding.
 
 Exact upstream commits are pinned in [UPSTREAM_PIN.txt](UPSTREAM_PIN.txt).
 
+## v0.2.0 Highlights
+
+- **Selective & Full W4A4 Prefill (`MUSE_PREFILL_W4A4=1|2`, opt-in)**: uses `v_wmma_i32_16x16x16_iu4_w32` with fused `AddNormWht128`, GPU WHT-128 weight rotation at load (zero disk edits), achieving **52.7–57.6 TOPS burst / 42.7–45.0 TOPS sustained** and **+16–28% E2E prefill** (up to **680 tok/s** 2K / **652 tok/s** 3.25K on Balanced 93 W) with `p17=629/629`, math, JSON, LRU code, `9/9` tool calls, and `math_nll=0.0998` vs `0.1016`.
+- **Track 1A Calibration (`MUSE_TREE_TEMPERATURE`, `MUSE_TREE_BETA`, `MUSE_DRAFT_TEMP_U`, `MUSE_DRAFT_LAMBDA`)**: `(1.35, -0.10)` cuts greedy rounds `538 → 520` (−3.3%, chat 43→39 rd) with identical SHA-256.
+- **Track 1B Dual SAM Hybrid (`MUSE_SAM_HYBRID=1`, opt-in)**: prefix-shared `sam_prompt` + `sam_dyn`, byte-identical; kept default OFF (`first_pos` SAM hit 9/48 greedy, 0/51 stress).
+- **Track 1C Stress & UAD Gate**: `11/11` SHA-256 exact vs no-drafter decode (5× 800-tok greedy, 5× 800-tok `T=1.0`, and 12,819-tok multi-turn prompt at 67.5 vs 12.6 tok/s), plus 3 concurrent streaming requests and 5-turn tool loop (`gufo_prefix_cache_hits_total`: `0 → 3179`).
+- **Track 2A Prefill Audit**: `franzmoca`'s `packed_gemm` is already W4A8 `iu8` WMMA (`29–33.4 TOPS` flat `M=256..2560`, no MALL cliff or `M=2400` tail bug); `MUSE_PREFILL_UBATCH=2048` beats `1024` and `512`.
+
+See [BENCHMARKS-V02.md](BENCHMARKS-V02.md) for full measured tables and remaining limits.
+
 ## v0.1.0 Highlights — Exact B=16 Tree Verify
 
 DFlash-2 outputs a 15 × 16 candidate lattice with pairwise edge scores in a single
